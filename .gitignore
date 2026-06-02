@@ -1,0 +1,10 @@
+# Variáveis de ambiente (contém senhas)
+.env
+
+# Dependências / build dos frontends Node
+node_modules/
+.next/
+npm-debug.log*
+
+# Sistema
+.DS_Store
