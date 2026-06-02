@@ -1,0 +1,200 @@
+name: complex-wordpress
+services:
+  db:
+    image: mysql:8.0
+    container_name: wordpress_db
+    restart: unless-stopped
+    command: '--default-authentication-plugin=mysql_native_password'
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    volumes:
+      - db_data:/var/lib/mysql
+    networks:
+      - wordpress_net
+
+  mongo:
+    image: mongo:7
+    container_name: wordpress_mongo
+    restart: unless-stopped
+    ports:
+      - 27017:27017
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - wordpress_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: wordpress_redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - wordpress_net
+
+  # Worker do cliente: consome o stream de eventos e grava no Mongo do cliente.
+  # Para vários clientes, replique este serviço com outro CLIENT_ID (consumer group)
+  # e, se quiser bancos separados, outro MONGODB_DB/MONGODB_URI.
+  worker:
+    build: ./worker
+    image: complex-wordpress-worker
+    container_name: wordpress_worker
+    restart: unless-stopped
+    depends_on:
+      - redis
+      - mongo
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      STREAM_KEY: ${POSTS_STREAM:-posts:events}
+      CLIENT_ID: ${CLIENT_ID:-client-default}
+      CONSUMER_NAME: consumer-1
+      MONGODB_URI: mongodb://mongo:27017
+      MONGODB_DB: ${MONGODB_DB:-wordpress}
+      MONGODB_COLLECTION: ${MONGODB_COLLECTION:-posts}
+    networks:
+      - wordpress_net
+
+  wordpress:
+    build: ./wordpress
+    image: complex-wordpress-wp
+    container_name: wordpress_app
+    restart: unless-stopped
+    depends_on:
+      - db
+      - redis
+    ports:
+      - "${WORDPRESS_PORT:-8585}:80"
+    environment:
+      WORDPRESS_DB_HOST: db:3306
+      WORDPRESS_DB_NAME: ${MYSQL_DATABASE}
+      WORDPRESS_DB_USER: ${MYSQL_USER}
+      WORDPRESS_DB_PASSWORD: ${MYSQL_PASSWORD}
+      # WP só publica eventos no Redis Stream (não escreve no Mongo)
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      POSTS_STREAM: ${POSTS_STREAM:-posts:events}
+      # Faz o WordPress reconhecer HTTPS vindo do proxy (evita loop de redirect)
+      WORDPRESS_CONFIG_EXTRA: |
+        if (isset($$_SERVER['HTTP_X_FORWARDED_PROTO']) && $$_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') {
+          $$_SERVER['HTTPS'] = 'on';
+        }
+    volumes:
+      - wordpress_data:/var/www/html
+      - ./mu-plugins:/var/www/html/wp-content/mu-plugins
+    networks:
+      - wordpress_net
+      - www
+    labels:
+      - "traefik.enable=true"
+      # Router HTTPS: serve o WordPress
+      - "traefik.http.routers.wordpress.rule=Host(`wordpress.localhost`) && PathRegexp(`wp-`)"
+      - "traefik.http.routers.wordpress.entrypoints=https"
+      - "traefik.http.routers.wordpress.tls=true"
+      - "traefik.http.services.wordpress.loadbalancer.server.port=80"
+      # Router HTTP: redireciona tudo desse host para HTTPS
+      - "traefik.http.routers.wordpress-http.rule=Host(`wordpress.localhost`)"
+      - "traefik.http.routers.wordpress-http.entrypoints=http"
+      - "traefik.http.routers.wordpress-http.middlewares=wordpress-https-redirect"
+      - "traefik.http.middlewares.wordpress-https-redirect.redirectscheme.scheme=https"
+      - "traefik.http.middlewares.wordpress-https-redirect.redirectscheme.permanent=true"
+
+  phpmyadmin:
+    image: phpmyadmin:latest
+    container_name: wordpress_phpmyadmin
+    restart: unless-stopped
+    depends_on:
+      - db
+    environment:
+      PMA_HOST: db
+      PMA_PORT: 3306
+      PMA_USER: ${MYSQL_USER}
+      PMA_PASSWORD: ${MYSQL_PASSWORD}
+      UPLOAD_LIMIT: 256M
+    networks:
+      - wordpress_net
+      - www
+    labels:
+      - "traefik.enable=true"
+      # Router HTTPS: serve o phpMyAdmin
+      - "traefik.http.routers.phpmyadmin.rule=Host(`pma.wordpress.localhost`)"
+      - "traefik.http.routers.phpmyadmin.entrypoints=https"
+      - "traefik.http.routers.phpmyadmin.tls=true"
+      - "traefik.http.services.phpmyadmin.loadbalancer.server.port=80"
+      # Router HTTP: redireciona para HTTPS
+      - "traefik.http.routers.phpmyadmin-http.rule=Host(`pma.wordpress.localhost`)"
+      - "traefik.http.routers.phpmyadmin-http.entrypoints=http"
+      - "traefik.http.routers.phpmyadmin-http.middlewares=wordpress-https-redirect"
+
+  frontend:
+    build: ./frontend
+    image: complex-wordpress-frontend
+    container_name: wordpress_frontend
+    restart: unless-stopped
+    depends_on:
+      - mongo
+    environment:
+      # Agora o frontend lê do MongoDB, não mais da API do WordPress
+      MONGODB_URI: mongodb://mongo:27017
+      MONGODB_DB: ${MONGODB_DB:-wordpress}
+      MONGODB_COLLECTION: ${MONGODB_COLLECTION:-posts}
+    volumes:
+      - ./frontend:/var/www/html
+    networks:
+      - wordpress_net
+      - www
+    labels:
+      - "traefik.enable=true"
+      # Router HTTPS: serve o frontend
+      - "traefik.http.routers.frontend.rule=Host(`front.wordpress.localhost`)"
+      - "traefik.http.routers.frontend.entrypoints=https"
+      - "traefik.http.routers.frontend.tls=true"
+      - "traefik.http.services.frontend.loadbalancer.server.port=80"
+      # Router HTTP: redireciona para HTTPS
+      - "traefik.http.routers.frontend-http.rule=Host(`front.wordpress.localhost`)"
+      - "traefik.http.routers.frontend-http.entrypoints=http"
+      - "traefik.http.routers.frontend-http.middlewares=wordpress-https-redirect"
+
+  frontend-next:
+    build: ./frontend-next
+    container_name: wordpress_frontend_next
+    restart: unless-stopped
+    depends_on:
+      - mongo
+    environment:
+      # Agora o frontend lê do MongoDB, não mais da API do WordPress
+      MONGODB_URI: mongodb://mongo:27017
+      MONGODB_DB: ${MONGODB_DB:-wordpress}
+      MONGODB_COLLECTION: ${MONGODB_COLLECTION:-posts}
+    networks:
+      - wordpress_net
+      - www
+    labels:
+      - "traefik.enable=true"
+      # Router HTTPS: serve o frontend Next.js
+      - "traefik.http.routers.frontend-next.rule=Host(`next.wordpress.localhost`) || (Host(`wordpress.localhost`) && !PathRegexp(`wp-`))"
+      - "traefik.http.routers.frontend-next.entrypoints=https"
+      - "traefik.http.routers.frontend-next.tls=true"
+      - "traefik.http.services.frontend-next.loadbalancer.server.port=3000"
+      # Router HTTP: redireciona para HTTPS
+      - "traefik.http.routers.frontend-next-http.rule=Host(`next.wordpress.localhost`) || (Host(`wordpress.localhost`) && !PathRegexp(`wp-`))"
+      - "traefik.http.routers.frontend-next-http.entrypoints=http"
+      - "traefik.http.routers.frontend-next-http.middlewares=wordpress-https-redirect"
+
+volumes:
+  db_data:
+  wordpress_data:
+  mongo_data:
+  redis_data:
+
+networks:
+  www:
+    external: true
+  wordpress_net:
+    driver: bridge
